@@ -16,10 +16,10 @@ const {
   MessageFlags
 } = require('discord.js');
 
-const { BRAND_NAME, EMBED_COLOR, ROLES, CHANNELS, QUIZ_REWARD_BEANS, QUIZ_BANK } = require('./src/configConstants');
-const { connectMongo, getGuildConfig, getMemberState, MemberState } = require('./src/dbMongo');
-const { t } = require('./src/utils-i18n');
-const { safeReply, safeUpdate } = require('./src/utilsSafeInteraction');
+const { BRAND_NAME, EMBED_COLOR, ROLES, CHANNELS, QUIZ_REWARD_BEANS, QUIZ_BANK } = require('./configConstants');
+const { connectMongo, getGuildConfig, getMemberState, MemberState } = require('./dbMongo');
+const { t } = require('./utils-i18n');
+const { safeReply, safeUpdate } = require('./utilsSafeInteraction');
 
 const port = Number(process.env.PORT) || 3000;
 http.createServer((req, res) => {
@@ -426,6 +426,9 @@ client.on('interactionCreate', async (interaction) => {
         const tokenId = id.replace('ban_perm_', '');
         const data = pendingBans.get(tokenId);
         if (!data) return safeReply(interaction, { content: 'Solicitud expirada.', flags: MessageFlags.Ephemeral });
+        if (interaction.user.id !== data.staffId) {
+          return safeReply(interaction, { content: 'Solo el miembro del Staff que inició este baneo puede confirmarlo.', flags: MessageFlags.Ephemeral });
+        }
         await interaction.guild.members.ban(data.targetId, { reason: data.reason });
         pendingBans.delete(tokenId);
         return safeUpdate(interaction, { content: `Usuario <@${data.targetId}> baneado permanentemente.`, components: [] });
@@ -433,7 +436,11 @@ client.on('interactionCreate', async (interaction) => {
 
       if (id.startsWith('ban_temp_')) {
         const tokenId = id.replace('ban_temp_', '');
-        if (!pendingBans.has(tokenId)) return safeReply(interaction, { content: 'Solicitud expirada.', flags: MessageFlags.Ephemeral });
+        const data = pendingBans.get(tokenId);
+        if (!data) return safeReply(interaction, { content: 'Solicitud expirada.', flags: MessageFlags.Ephemeral });
+        if (interaction.user.id !== data.staffId) {
+          return safeReply(interaction, { content: 'Solo el miembro del Staff que inició este baneo puede confirmarlo.', flags: MessageFlags.Ephemeral });
+        }
         const modal = new ModalBuilder().setCustomId(`ban_temp_modal_${tokenId}`).setTitle('Baneo temporal');
         const input = new TextInputBuilder()
           .setCustomId('seconds_input')
@@ -516,6 +523,9 @@ client.on('interactionCreate', async (interaction) => {
         const tokenId = interaction.customId.replace('ban_temp_modal_', '');
         const data = pendingBans.get(tokenId);
         if (!data) return safeReply(interaction, { content: 'Solicitud expirada.', flags: MessageFlags.Ephemeral });
+        if (interaction.user.id !== data.staffId) {
+          return safeReply(interaction, { content: 'Solo el miembro del Staff que inició este baneo puede confirmarlo.', flags: MessageFlags.Ephemeral });
+        }
         const seconds = Number(interaction.fields.getTextInputValue('seconds_input').trim());
         if (!Number.isFinite(seconds) || seconds <= 0) {
           return safeReply(interaction, { content: 'Ingresa un número válido de segundos.', flags: MessageFlags.Ephemeral });
