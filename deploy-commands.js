@@ -1,5 +1,5 @@
 const { REST, Routes } = require('discord.js');
-const { commandsJSON } = require('./src/commands');
+const { commandsJSON } = require('./commands');
 
 async function deploy() {
   const token = process.env.DISCORD_TOKEN;
