@@ -1,0 +1,14 @@
+{
+  "name": "security-raven",
+  "version": "1.0.0",
+  "description": "Discord bot for Security Raven (moderation, anti-raid, verification, quiz)",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "deploy": "node deploy-commands.js"
+  },
+  "dependencies": {
+    "discord.js": "^14.16.3",
+    "mongoose": "^8.8.4"
+  }
+}
