@@ -13,7 +13,8 @@ const {
   TextInputStyle,
   ChannelType,
   PermissionsBitField,
-  MessageFlags
+  MessageFlags,
+  AuditLogEvent
 } = require('discord.js');
 
 const { BRAND_NAME, EMBED_COLOR, ROLES, CHANNELS, QUIZ_REWARD_BEANS, QUIZ_BANK } = require('./configConstants');
@@ -43,6 +44,7 @@ const client = new Client({
 
 const pendingBans = new Map();
 const spamTracker = new Map();
+const channelActionTracker = new Map();
 const activeQuizzes = new Map();
 const verifyCodes = new Map();
 
@@ -52,6 +54,16 @@ function isWhitelisted(cfg, userId) {
 
 function isBlacklisted(cfg, userId) {
   return Array.isArray(cfg.blacklist) && cfg.blacklist.includes(userId);
+}
+
+function getForbiddenChannels(cfg) {
+  return Array.isArray(cfg.forbiddenChannels) ? cfg.forbiddenChannels : [];
+}
+
+function getAntiNukeChannelSettings(cfg) {
+  const limit = Number(cfg.channelNukeLimit) || 3;
+  const windowSec = Number(cfg.channelNukeWindow) || 3;
+  return { limit, windowSec, windowMs: windowSec * 1000 };
 }
 
 async function applyTempBan(guild, userId, seconds, reason, sourceUser = null) {
@@ -88,6 +100,36 @@ async function processExpiredTempBans() {
   }
 }
 
+async function handleChannelNukeEvent(guild, auditType, targetId, actionLabel) {
+  try {
+    const cfg = await getGuildConfig(guild.id);
+    if (!cfg.antiRaidActive) return;
+
+    const logs = await guild.fetchAuditLogs({ type: auditType, limit: 3 }).catch(() => null);
+    const entry = logs?.entries?.find((e) => e.target?.id === targetId) || logs?.entries?.first();
+    if (!entry || !entry.executor) return;
+
+    const executorId = entry.executor.id;
+    if (executorId === client.user.id || isWhitelisted(cfg, executorId)) return;
+
+    const { limit, windowSec, windowMs } = getAntiNukeChannelSettings(cfg);
+    const key = `${guild.id}:${executorId}`;
+    const now = Date.now();
+    const list = (channelActionTracker.get(key) || []).filter((ts) => now - ts <= windowMs);
+    list.push(now);
+    channelActionTracker.set(key, list);
+
+    if (list.length >= limit) {
+      channelActionTracker.delete(key);
+      await guild.members.ban(executorId, {
+        reason: `Anti-Nuke Canales: ${list.length} acciones (${actionLabel}) en ${windowSec}s`
+      }).catch(() => null);
+    }
+  } catch (err) {
+    console.error(`[handleChannelNukeEvent:${actionLabel}]`, err.message);
+  }
+}
+
 client.once('ready', async () => {
   console.log(`[BOT] Conectado como ${client.user.tag}`);
   await connectMongo().catch((e) => console.error('[Mongo]', e.message));
@@ -120,11 +162,37 @@ client.on('guildMemberAdd', async (member) => {
   }
 });
 
+client.on('channelCreate', async (channel) => {
+  if (!channel.guild) return;
+  await handleChannelNukeEvent(channel.guild, AuditLogEvent.ChannelCreate, channel.id, 'crear');
+});
+
+client.on('channelDelete', async (channel) => {
+  if (!channel.guild) return;
+  await handleChannelNukeEvent(channel.guild, AuditLogEvent.ChannelDelete, channel.id, 'borrar');
+});
+
+client.on('channelUpdate', async (oldChannel, newChannel) => {
+  if (!newChannel.guild) return;
+  await handleChannelNukeEvent(newChannel.guild, AuditLogEvent.ChannelUpdate, newChannel.id, 'modificar');
+});
+
 client.on('messageCreate', async (message) => {
   if (!message.guild || message.author.bot) return;
   try {
     const cfg = await getGuildConfig(message.guild.id);
-    if (!cfg.antiRaidActive || isWhitelisted(cfg, message.author.id)) return;
+    if (isWhitelisted(cfg, message.author.id)) return;
+
+    const forbidden = getForbiddenChannels(cfg);
+    if (forbidden.includes(message.channel.id)) {
+      await message.delete().catch(() => null);
+      await message.member?.ban({
+        reason: `Escribió en canal prohibido (#${message.channel.name}) — ${BRAND_NAME}`
+      }).catch(() => null);
+      return;
+    }
+
+    if (!cfg.antiRaidActive) return;
 
     const key = `${message.guild.id}:${message.author.id}`;
     const now = Date.now();
@@ -173,6 +241,32 @@ client.on('interactionCreate', async (interaction) => {
         return safeReply(interaction, { content: `Anti-Spam configurado en **${num}** mensajes por segundo.`, flags: MessageFlags.Ephemeral });
       }
 
+      if (name === 'forbidden-channel') {
+        const targetChannel = interaction.options.getChannel('channel', true);
+        const current = getForbiddenChannels(cfg);
+        const idx = current.indexOf(targetChannel.id);
+
+        if (idx >= 0) {
+          current.splice(idx, 1);
+          cfg.forbiddenChannels = current;
+          cfg.markModified('forbiddenChannels');
+          await cfg.save();
+          return safeReply(interaction, {
+            content: `${targetChannel} eliminado de los canales prohibidos.`,
+            flags: MessageFlags.Ephemeral
+          });
+        }
+
+        current.push(targetChannel.id);
+        cfg.forbiddenChannels = current;
+        cfg.markModified('forbiddenChannels');
+        await cfg.save();
+        return safeReply(interaction, {
+          content: `${targetChannel} añadido como canal prohibido. Quien escriba ahí (y no esté en whitelist) será baneado.`,
+          flags: MessageFlags.Ephemeral
+        });
+      }
+
       if (name === 'blacklist') {
         const target = interaction.options.getUser('user', true);
         const idx = cfg.blacklist.indexOf(target.id);
@@ -196,10 +290,13 @@ client.on('interactionCreate', async (interaction) => {
         }
         cfg.whitelist.push(target.id);
         await cfg.save();
-        return safeReply(interaction, { content: `${target} añadido a la whitelist (permisos y anti-kick activos).`, flags: MessageFlags.Ephemeral });
+        return safeReply(interaction, { content: `${target} añadido a la whitelist (inmortal ante kick, anti-spam, anti-nuke y forbidden-channel).`, flags: MessageFlags.Ephemeral });
       }
 
       if (name === 'config') {
+        const { limit, windowSec } = getAntiNukeChannelSettings(cfg);
+        const forbiddenCount = getForbiddenChannels(cfg).length;
+
         const embed = new EmbedBuilder()
           .setTitle(`${BRAND_NAME} — Configuración`)
           .setColor(EMBED_COLOR)
@@ -207,7 +304,9 @@ client.on('interactionCreate', async (interaction) => {
             { name: 'Anti-Raid', value: cfg.antiRaidActive ? 'Activo' : 'Inactivo', inline: true },
             { name: 'Estrictez', value: cfg.strictness, inline: true },
             { name: 'Idioma', value: cfg.language, inline: true },
-            { name: 'Anti-Spam', value: `${cfg.antispamLimit} msg/s`, inline: true }
+            { name: 'Anti-Spam', value: `${cfg.antispamLimit} msg/s`, inline: true },
+            { name: 'Anti-Nuke Canales', value: `${limit} acc. / ${windowSec}s`, inline: true },
+            { name: 'Canales prohibidos', value: `${forbiddenCount}`, inline: true }
           );
 
         const row1 = new ActionRowBuilder().addComponents(
@@ -220,7 +319,10 @@ client.on('interactionCreate', async (interaction) => {
           new ButtonBuilder().setCustomId('cfg_lang_en').setLabel('English 🏴󠁧󠁢󠁥󠁮󠁧󠁿').setStyle(ButtonStyle.Primary),
           new ButtonBuilder().setCustomId('cfg_lang_pl').setLabel('Polski 🇵🇱').setStyle(ButtonStyle.Primary)
         );
-        return safeReply(interaction, { embeds: [embed], components: [row1, row2], flags: MessageFlags.Ephemeral });
+        const row3 = new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId('cfg_nuke_channels').setLabel('Anti-Nuke Canales').setStyle(ButtonStyle.Danger)
+        );
+        return safeReply(interaction, { embeds: [embed], components: [row1, row2, row3], flags: MessageFlags.Ephemeral });
       }
 
       if (name === 'verify') {
@@ -392,7 +494,7 @@ client.on('interactionCreate', async (interaction) => {
               '`/active-system` · `/disable-system` · `/verify`',
               '`/ban` · `/warn` · `/kick` · `/mute` · `/unban`',
               '`/blacklist` · `/whitelist` · `/config` · `/antispam`',
-              '`/quiz` · `/saldo` · `/help`'
+              '`/forbidden-channel` · `/quiz` · `/saldo` · `/help`'
             ].join('\n')
           );
         return safeReply(interaction, { embeds: [embed], flags: MessageFlags.Ephemeral });
@@ -449,6 +551,33 @@ client.on('interactionCreate', async (interaction) => {
           .setStyle(TextInputStyle.Short)
           .setRequired(true);
         modal.addComponents(new ActionRowBuilder().addComponents(input));
+        return interaction.showModal(modal);
+      }
+
+      if (id === 'cfg_nuke_channels') {
+        const { limit, windowSec } = getAntiNukeChannelSettings(cfg);
+        const modal = new ModalBuilder()
+          .setCustomId('cfg_nuke_channels_modal')
+          .setTitle('Configurar Anti-Nuke Canales');
+
+        const limitInput = new TextInputBuilder()
+          .setCustomId('nuke_limit_input')
+          .setLabel('Máximo de acciones (crear/borrar/editar)')
+          .setValue(String(limit))
+          .setStyle(TextInputStyle.Short)
+          .setRequired(true);
+
+        const windowInput = new TextInputBuilder()
+          .setCustomId('nuke_window_input')
+          .setLabel('Ventana de tiempo en segundos (1 a 3)')
+          .setValue(String(windowSec))
+          .setStyle(TextInputStyle.Short)
+          .setRequired(true);
+
+        modal.addComponents(
+          new ActionRowBuilder().addComponents(limitInput),
+          new ActionRowBuilder().addComponents(windowInput)
+        );
         return interaction.showModal(modal);
       }
 
@@ -517,6 +646,32 @@ client.on('interactionCreate', async (interaction) => {
         if (cfg.verifyConfig?.verifiedRoleId) await member.roles.add(cfg.verifyConfig.verifiedRoleId).catch(() => null);
         if (cfg.verifyConfig?.unverifiedRoleId) await member.roles.remove(cfg.verifyConfig.unverifiedRoleId).catch(() => null);
         return safeReply(interaction, { content: 'Verificación por código completada.', flags: MessageFlags.Ephemeral });
+      }
+
+      if (interaction.customId === 'cfg_nuke_channels_modal') {
+        const limit = Number(interaction.fields.getTextInputValue('nuke_limit_input').trim());
+        const windowSec = Number(interaction.fields.getTextInputValue('nuke_window_input').trim());
+
+        if (!Number.isInteger(limit) || limit < 1 || limit > 20) {
+          return safeReply(interaction, {
+            content: 'El máximo de acciones debe ser un número entero entre 1 y 20.',
+            flags: MessageFlags.Ephemeral
+          });
+        }
+        if (!Number.isInteger(windowSec) || windowSec < 1 || windowSec > 3) {
+          return safeReply(interaction, {
+            content: 'La ventana de tiempo debe ser un número entero entre 1 y 3 segundos.',
+            flags: MessageFlags.Ephemeral
+          });
+        }
+
+        cfg.channelNukeLimit = limit;
+        cfg.channelNukeWindow = windowSec;
+        await cfg.save();
+        return safeReply(interaction, {
+          content: `Anti-Nuke de canales actualizado: **${limit}** acciones en **${windowSec}s**.`,
+          flags: MessageFlags.Ephemeral
+        });
       }
 
       if (interaction.customId.startsWith('ban_temp_modal_')) {
