@@ -8,6 +8,9 @@ const guildConfigSchema = new mongoose.Schema({
   strictness: { type: String, enum: ['min', 'mild', 'strict'], default: 'mild' },
   language: { type: String, enum: ['es', 'en', 'pl'], default: 'es' },
   antispamLimit: { type: Number, default: 10, min: 7, max: 15 },
+  channelNukeLimit: { type: Number, default: 3, min: 1, max: 20 },
+  channelNukeWindow: { type: Number, default: 3, min: 1, max: 3 },
+  forbiddenChannels: { type: [String], default: [] },
   verifyConfig: {
     title: { type: String, default: 'Verificación — Security Raven' },
     description: { type: String, default: 'Verifica tu cuenta para entrar al servidor.' },
