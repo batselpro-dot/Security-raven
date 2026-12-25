@@ -66,6 +66,14 @@ const commandBuilders = [
     .addUserOption((o) => o.setName('user').setDescription('Usuario').setRequired(true)),
 
   new SlashCommandBuilder()
+    .setName('forbidden-channel')
+    .setDescription('Activa o quita un canal prohibido (banea a quien escriba ahí)')
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+    .addChannelOption((o) =>
+      o.setName('channel').setDescription('Canal a marcar o desmarcar').setRequired(true)
+    ),
+
+  new SlashCommandBuilder()
     .setName('config')
     .setDescription('Ajusta estrictez, idioma y opciones de Security Raven')
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
